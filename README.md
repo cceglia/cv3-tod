@@ -15,9 +15,16 @@ declares no storage feature; prints live on the host. The stock driver's list vf
 A match means the sensor compared the presented finger with the template whose handle is recorded
 in the print and answered with that same handle. It does **not** mean:
 
-- that the other end of the cable is genuine: the channel authenticates neither side;
-- that a reply is fresh: the MAC key is a fixed constant published in the protocol, so the MAC proves
-  the frame was built by something that knows the protocol, not that the sender is the sensor;
+- that the chip proved who it is on first contact: the protocol has no attestation (the bytes after
+  the sensor's public key are zero) and the host does not authenticate itself to the chip. The plugin
+  pins the sensor's static ECDH public key at the first enrolment (or the first match of a print
+  enrolled before the pin existed) and refuses any other key afterwards. A device that presents
+  another key is refused at open; one that replays the pinned key cannot derive the session key, so
+  its replies do not decrypt. This is trust on first use: a device that impersonated the sensor
+  before the first enrolment would be pinned instead;
+- that a reply is fresh beyond the session: the MAC key is a fixed constant published in the
+  protocol, so the MAC proves the frame was built by something that knows the protocol. Freshness
+  comes from the session key, which a new host key makes different on every open;
 - that a replayed reply is detected: binding checks the reply's content, not when it was made;
 - that the confirmation touch at enrolment was the same finger as the twelve samples.
 
@@ -32,7 +39,9 @@ guessed. What the driver does not claim is as important as what it does.
 | `handshake` | Runs `0x23`/`0x24`, derives the session key and releases the handle. |
 | `open` / `close` | Opens the wrapped `0x02` session and releases it with plain `0x04`. |
 | `capture` | Arms `0x66`, waits for the finger, reads the sample hash and tears the session down. `--hex` also prints the decrypted arm reply: its lengths, hex rows and TLV scan. |
-| `inventory` | Sends the wrapped `0x2F` inventory query and dumps its reply: the raw and plaintext lengths, the plaintext in 16-byte rows and a best-effort TLV scan. It is the ticket-16 measurement tool and does not yet decode the reply. |
+| `inventory` | Sends the reference tool's wrapped `0x2F` "inventory" query and dumps its reply. The sensor refuses it with `0x0E`; the vendor library has no such call. Kept as a measurement tool. |
+| `objects` | Sends the vendor's object enumeration (`0x0D`, `--type` selects an object type) and prints the handles, or the refusal status and its decrypted body. The sensor measured here refuses every type with `0x100015`. |
+| `delete-object` | Deletes one object by `--handle` with the vendor's `0x0A`. A handle the sensor does not hold answers `0x1B`. It deletes whatever handle it is given, including another system's template: use it only for handles you enrolled. |
 | `enroll` | Discards, starts, captures, submits, commits and prints the template id it now holds. `--commit-sample-hash` forces the last sample hash into the commit; `--show-commit` prints the decrypted `0x6E` reply, its lengths and TLV scan. |
 | `enroll-then-verify` | Enrols and commits, then takes one confirmation touch and matches it in the **same session**. It reports whether a match immediately after a commit works, and when the commit reply names a handle it matches on `0x2F`, records that handle in the `CV3P` payload and prints `print accepted`/`print rejected`; with no handle it falls back to `0x73`. `--commit-sample-hash` forces the last sample hash into the commit and the confirmation match; `--show-commit` dumps the commit reply; `--handle` adds `u32` template handles. When the commit reply names a handle, the confirmation matches it with `0x2F` and the probe prints the bound print payload it would store. |
 | `verify` | Captures and sends the vendor's identify: **`0x2F`** by default (no hash, matches the `u32` handle array) and **`0x73`** when `--template` supplies a hash. Prints the command sent, the raw status, the verdict word, the matched template handle, the reply lengths and the decrypted plaintext with a TLV scan. `--template <40 hex>` adds the optional `(3,20,hash)` entry; `--handle` adds `u32` template handles to the one-to-many array and enables the binding check (`binding accepted` only when the reply carries that exact id); `--command 72` sends the one-to-one verify instead. |
@@ -246,6 +255,12 @@ type is press, and enrolment declares thirteen stages. The class advertises `VER
 enrolment is gated by the non-zero stage count because this libfprint ABI has no `ENROLL` feature
 bit. The sensor's store is not decoded (ticket 16), so the driver declares no storage feature.
 
+The plugin keeps one record, `/var/lib/fprint/.cv3-tod/host-state` (mode 0600 in a 0700 directory,
+replaced atomically): the SHA-256 of the pinned sensor key and the template handles this host
+committed. A damaged record refuses the sensor instead of guessing. After a sensor or system board
+replacement the open is refused, and so is a claim to delete prints: as root, remove that file and
+the prints under `/var/lib/fprint/*/cv3`, then enrol again.
+
 What works through `fprintd`: Claim opens the `0x23`/`0x24` handshake and the wrapped `0x02`
 session, Release sends `0x04`; `fprintd-enroll` collects up to twelve samples, commits, takes one
 confirmation touch and stores a bound print; `fprintd-verify` captures, sends `0x2F` with the print's
@@ -319,6 +334,9 @@ raw reply length, the plaintext length, 16-byte hex rows and the TLV scan. The v
 saves its reply through an out list of a type-3 blob and a type-0 `u32`; that `u32` is the template
 handle identify later names, so this is the measurement tickets 06/07/09/20 need. Recordings stay
 wire-only: the plaintext is printed, never recorded.
+
+`cvctl objects` and `cvctl delete-object` use the vendor's object commands, read from its Linux TOD
+library (`cv_enumerate_objects`, `cv_delete_object`): see `docs/protocol-notes.md`.
 
 `cvctl inventory` reports the two lengths, the decrypted plaintext and a best-effort TLV scan of the
 `0x2F` reply, without assuming the reply lists stored templates. Measured 2026-10-29: the query is
