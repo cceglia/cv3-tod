@@ -25,8 +25,10 @@ pub mod enrol;
 pub mod event;
 pub mod frame;
 pub mod handshake;
+pub mod host_state;
 pub mod identify;
 pub mod inventory;
+pub mod objects;
 pub mod operation;
 pub mod print;
 pub mod proto;
@@ -57,6 +59,10 @@ pub use identify::{Candidate, Gallery, GalleryEntry, Identify, IdentifyError, Id
 pub use inventory::{
     INVENTORY_PLAINTEXT_LEN, INVENTORY_TLV_LEN, Inventory, InventoryError, InventoryReply,
     TLV_ALIGNMENT, TLV_HEADER_LEN, TlvEntry, TlvScan, inventory_tlv, scan_tlv,
+};
+pub use objects::{
+    DeleteObject, Deleted, EnumerateObjects, ListError, NO_SUCH_OBJECT, OBJECT_PLAINTEXT_LEN,
+    OBJECT_TLV_LEN, ObjectError, ObjectList, delete_tlv, enumerate_tlv, parse_object_list,
 };
 pub use operation::Operation;
 pub use print::{
