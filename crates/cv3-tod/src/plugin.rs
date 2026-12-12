@@ -23,10 +23,12 @@ use cv3_core::bind::{
     BindError, BoundEnrolment, ENROL_STAGES, EnrolAndBind, EnrolFailure, EnrolStages,
 };
 use cv3_core::capture::CaptureError;
-use cv3_core::enrol::EnrolError;
+use cv3_core::enrol::{Enrol, EnrolError, EnrolledTemplate};
 use cv3_core::event::{Action, TransportError};
 use cv3_core::handshake::{Handshake, HandshakeError};
+use cv3_core::host_state::{DeviceCheck, HostState};
 use cv3_core::identify::{Gallery, GalleryEntry, Identify, IdentifyError, IdentifyOutcome};
+use cv3_core::objects::{DeleteObject, Deleted, ObjectError};
 use cv3_core::operation::Operation;
 use cv3_core::print::{PRINT_PAYLOAD_LEN, PrintPayload};
 use cv3_core::session::{CloseError, CloseSession, OpenError, OpenSession, Session};
@@ -35,7 +37,16 @@ use cv3_wire::{
     Exchange, FingerWait, IoFailure, IoReply, Transfer, event_from_finger, event_from_outcome,
 };
 
-use crate::secret::{EnrolIvs, Secrets, VerifyIvs};
+use crate::secret::{EnrolIvs, Secrets, VerifyIvs, command_iv};
+use crate::store::StateStore;
+
+/// Where `fprintd` keeps this driver's prints. A refused sensor cannot be claimed, so the prints
+/// cannot be deleted through `fprintd`; the refusal names the files instead.
+const PRINT_FILES: &str = "/var/lib/fprint/*/cv3";
+
+/// The status the sensor answers a delete of a handle it does not hold with: the vendor library
+/// returns the same value for an invalid object handle.
+pub const STATUS_NO_SUCH_OBJECT: u32 = cv3_core::objects::NO_SUCH_OBJECT;
 
 /// What the shim should tell `libfprint` when an operation ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,8 +407,111 @@ enum Job {
     Verifying(Box<VerifyRun>),
     Identifying(Box<IdentifyRun>),
     Enrolling(Box<EnrolRun>),
+    Deleting(Box<DeleteRun>),
     Closing(CloseRun),
+    /// An opened session is being closed again because the sensor is not the pinned chip; the
+    /// outcome is reported once the handle is released.
+    Refusing(CloseRun, Outcome),
     Finished,
+}
+
+/// Why a run of deletes was started, which decides what it reports.
+enum DeletePurpose {
+    /// The client deleted one print.
+    Print,
+    /// The client cleared the store: every template this host owns.
+    Clear,
+    /// An enrolment failed after the sensor committed its template; the template is deleted and
+    /// the enrolment's own outcome reported.
+    Cleanup(Outcome),
+}
+
+/// One step of a delete run: perform this transfer, or report the final outcome.
+enum DeleteStep {
+    Transfer(Transfer),
+    Finished {
+        output: Result<Deleted, ObjectError>,
+        failure: Option<IoFailure>,
+    },
+}
+
+/// Deletes a queue of template handles one `0x0A` at a time on one session.
+struct DeleteRun {
+    flow: Flow<DeleteObject>,
+    handle: u32,
+    queue: VecDeque<u32>,
+    purpose: DeletePurpose,
+    /// The identity-key digest of the session the deletes run on.
+    device: [u8; 32],
+    /// Handles the sensor no longer holds (deleted now, or already gone).
+    removed: Vec<u32>,
+    /// Handles the sensor refused to delete, with its status.
+    refused: Vec<(u32, u32)>,
+    /// Handles whose delete was answered without a body, so their fate is unknown.
+    unconfirmed: Vec<u32>,
+}
+
+impl DeleteRun {
+    fn new(
+        session: Session,
+        mut queue: VecDeque<u32>,
+        purpose: DeletePurpose,
+    ) -> Result<Self, (Session, String)> {
+        let Some(handle) = queue.pop_front() else {
+            return Err((session, "cv3: nothing to delete".to_owned()));
+        };
+        let iv = match command_iv() {
+            Ok(iv) => iv,
+            Err(error) => return Err((session, format!("cv3: cannot delete: {error}"))),
+        };
+        let device = session.device_key_digest();
+        Ok(Self {
+            flow: Flow::new(DeleteObject::new(session, iv, handle)),
+            handle,
+            queue,
+            purpose,
+            device,
+            removed: Vec::new(),
+            refused: Vec::new(),
+            unconfirmed: Vec::new(),
+        })
+    }
+
+    fn start(&mut self) -> DeleteStep {
+        Self::classify(self.flow.start())
+    }
+
+    fn on_io_result(&mut self, reply: IoReply) -> DeleteStep {
+        Self::classify(self.flow.on_io_result(reply))
+    }
+
+    /// Moves on to the next queued handle on the session the last delete returned.
+    fn next(&mut self, session: Session) -> Result<DeleteStep, Session> {
+        let Some(handle) = self.queue.pop_front() else {
+            return Err(session);
+        };
+        let iv = match command_iv() {
+            Ok(iv) => iv,
+            Err(_) => {
+                self.queue.push_front(handle);
+                return Err(session);
+            }
+        };
+        self.handle = handle;
+        self.flow = Flow::new(DeleteObject::new(session, iv, handle));
+        Ok(self.start())
+    }
+
+    fn classify(step: FlowStep<Result<Deleted, ObjectError>>) -> DeleteStep {
+        match step {
+            FlowStep::Transfer(transfer) => DeleteStep::Transfer(transfer),
+            FlowStep::Finished { output, failure } => DeleteStep::Finished { output, failure },
+            FlowStep::Unsupported => DeleteStep::Finished {
+                output: Err(ObjectError::UnexpectedEvent),
+                failure: None,
+            },
+        }
+    }
 }
 
 /// One step of a whole verification: perform this transfer, or report the final outcome.
@@ -506,9 +620,13 @@ impl IdentifyRun {
     }
 }
 
-/// One step of a whole enrolment: perform this transfer, or report the final outcome.
+/// One step of a whole enrolment: perform this transfer, report the commit, or report the final
+/// outcome.
 enum EnrolStep {
     Transfer(Transfer),
+    /// The sensor committed the template. The confirmation has not started, so nothing about it
+    /// has been sent; the caller records the handle, then calls [`EnrolRun::confirm`].
+    Committed(Box<EnrolledTemplate>),
     Finished {
         output: Result<BoundEnrolment, EnrolFailure>,
         /// The last transport failure, which selects the `libfprint` error.
@@ -516,28 +634,103 @@ enum EnrolStep {
     },
 }
 
-/// Drives a whole [`EnrolAndBind`] over the shared transfer machinery.
+enum EnrolPhase {
+    /// Samples and the commit.
+    Collecting(Flow<Enrol>),
+    /// The confirmation touch and binding check.
+    Confirming(Flow<EnrolAndBind>),
+}
+
+/// Drives a whole enrolment over the shared transfer machinery, stopping between the commit and
+/// the confirmation so the committed handle is recorded before the confirmation capture is sent.
 struct EnrolRun {
-    flow: Flow<EnrolAndBind>,
+    phase: EnrolPhase,
+    confirmation_capture_iv: [u8; cv3_core::crypto::BLOCK_LEN],
+    match_iv: [u8; cv3_core::crypto::BLOCK_LEN],
 }
 
 impl EnrolRun {
-    fn new(operation: EnrolAndBind) -> Self {
+    fn new(session: Session, ivs: EnrolIvs) -> Self {
         Self {
-            flow: Flow::new(operation),
+            phase: EnrolPhase::Collecting(Flow::new(Enrol::new(session, ivs.enrol))),
+            confirmation_capture_iv: ivs.confirmation_capture,
+            match_iv: ivs.matching,
         }
     }
 
     fn stages(&self) -> EnrolStages {
-        self.flow.operation().stages()
+        match &self.phase {
+            EnrolPhase::Collecting(flow) => EnrolStages::collecting(flow.operation().progress()),
+            EnrolPhase::Confirming(flow) => flow.operation().stages(),
+        }
     }
 
     fn start(&mut self) -> EnrolStep {
-        Self::classify(self.flow.start())
+        match &mut self.phase {
+            EnrolPhase::Collecting(flow) => Self::collected(flow.start()),
+            EnrolPhase::Confirming(flow) => Self::classify(flow.start()),
+        }
     }
 
     fn on_io_result(&mut self, reply: IoReply) -> EnrolStep {
-        Self::classify(self.flow.on_io_result(reply))
+        match &mut self.phase {
+            EnrolPhase::Collecting(flow) => Self::collected(flow.on_io_result(reply)),
+            EnrolPhase::Confirming(flow) => Self::classify(flow.on_io_result(reply)),
+        }
+    }
+
+    /// Starts the confirmation for the template the commit returned.
+    fn confirm(&mut self, template: EnrolledTemplate) -> EnrolStep {
+        let collected = match &self.phase {
+            EnrolPhase::Collecting(flow) => flow.operation().progress(),
+            EnrolPhase::Confirming(_) => {
+                return EnrolStep::Finished {
+                    output: Err(EnrolFailure {
+                        error: BindError::AlreadyFinished,
+                        session: None,
+                        committed_handle: template.handle,
+                    }),
+                    failure: None,
+                };
+            }
+        };
+        self.phase = EnrolPhase::Confirming(Flow::new(EnrolAndBind::confirming(
+            template,
+            collected,
+            self.confirmation_capture_iv,
+            self.match_iv,
+        )));
+        self.start()
+    }
+
+    fn collected(step: FlowStep<Result<EnrolledTemplate, EnrolError>>) -> EnrolStep {
+        match step {
+            FlowStep::Transfer(transfer) => EnrolStep::Transfer(transfer),
+            FlowStep::Finished {
+                output: Ok(template),
+                ..
+            } => EnrolStep::Committed(Box::new(template)),
+            // The collection tore its session down; there is nothing to hand back.
+            FlowStep::Finished {
+                output: Err(error),
+                failure,
+            } => EnrolStep::Finished {
+                output: Err(EnrolFailure {
+                    error: BindError::Enrol(error),
+                    session: None,
+                    committed_handle: None,
+                }),
+                failure,
+            },
+            FlowStep::Unsupported => EnrolStep::Finished {
+                output: Err(EnrolFailure {
+                    error: BindError::UnexpectedEvent,
+                    session: None,
+                    committed_handle: None,
+                }),
+                failure: None,
+            },
+        }
     }
 
     fn classify(step: FlowStep<Result<BoundEnrolment, EnrolFailure>>) -> EnrolStep {
@@ -550,6 +743,7 @@ impl EnrolRun {
                 output: Err(EnrolFailure {
                     error: BindError::UnexpectedEvent,
                     session: None,
+                    committed_handle: None,
                 }),
                 failure: None,
             },
@@ -572,6 +766,10 @@ pub struct Plugin {
     payload: Option<[u8; PRINT_PAYLOAD_LEN]>,
     /// The gallery position of the last successful identification, until the shim takes it.
     matched: Option<usize>,
+    /// Where the host's record of the sensor lives.
+    store: StateStore,
+    /// The record as loaded when the session opened, kept current by every change.
+    state: HostState,
 }
 
 impl Default for Plugin {
@@ -582,13 +780,125 @@ impl Default for Plugin {
 
 impl Plugin {
     pub fn new() -> Self {
+        Self::with_store(StateStore::default())
+    }
+
+    /// A plugin whose host state lives in `store`. Test support; [`Self::new`] uses the default.
+    pub fn with_store(store: StateStore) -> Self {
         Self {
             job: Job::Idle,
             progress: VecDeque::new(),
             reported: Reported::default(),
             payload: None,
             matched: None,
+            store,
+            state: HostState::default(),
         }
+    }
+
+    /// Starts deleting the template a print names, on the live session.
+    ///
+    /// `payload` is the print's `fpi-data`. Only this driver's bound record names a template, and
+    /// only this host's enrolment writes one, so the handle in it is a template this host created.
+    /// A delete of a handle the sensor no longer holds succeeds: the print's template is gone
+    /// either way.
+    pub fn delete_start(&mut self, payload: &[u8]) -> Step {
+        if !matches!(self.job, Job::Session(_)) {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                "cv3: deleting a print needs an open sensor session",
+            ));
+        }
+        if payload.is_empty() {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::DataNotFound,
+                "cv3: the print carries no stored record, so there is no template to delete",
+            ));
+        }
+        let print = match PrintPayload::decode(payload) {
+            Ok(print) => print,
+            Err(error) => {
+                return Step::Finished(Outcome::error(
+                    OutcomeKind::DataInvalid,
+                    format!("cv3: the print's record names no template: {error}"),
+                ));
+            }
+        };
+        self.start_deletes(VecDeque::from([print.match_id()]), DeletePurpose::Print)
+    }
+
+    /// Starts deleting every template this host owns, on the live session.
+    ///
+    /// The sensor's store cannot be listed and is shared with other systems, so this never touches
+    /// a template the host did not record when it committed it.
+    pub fn clear_start(&mut self) -> Step {
+        if !matches!(self.job, Job::Session(_)) {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                "cv3: clearing the store needs an open sensor session",
+            ));
+        }
+        let owned: VecDeque<u32> = self.state.owned.iter().copied().collect();
+        if owned.is_empty() {
+            return Step::Finished(Outcome::ok());
+        }
+        self.start_deletes(owned, DeletePurpose::Clear)
+    }
+
+    /// The host state as this plugin last saw it. Test support.
+    pub fn host_state(&self) -> &HostState {
+        &self.state
+    }
+
+    fn start_deletes(&mut self, queue: VecDeque<u32>, purpose: DeletePurpose) -> Step {
+        let Job::Session(session) = std::mem::replace(&mut self.job, Job::Finished) else {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                "cv3: deleting needs an open sensor session",
+            ));
+        };
+        match DeleteRun::new(session, queue, purpose) {
+            Ok(mut run) => {
+                let step = run.start();
+                self.after_delete_step(run, step)
+            }
+            Err((session, message)) => {
+                self.job = Job::Session(session);
+                Step::Finished(Outcome::error(OutcomeKind::General, message))
+            }
+        }
+    }
+
+    /// Records templates this host committed, pinning the sensor if it is not pinned yet.
+    fn record_owned(&mut self, handles: &[u32], device: [u8; 32]) -> Result<(), String> {
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        state.owned.extend(handles.iter().copied());
+        if state.device.is_none() {
+            state.device = Some(device);
+        }
+        if state == self.state {
+            return Ok(());
+        }
+        self.store.save(&state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Forgets templates the sensor no longer holds.
+    fn forget_owned(&mut self, handles: &[u32]) -> Result<(), String> {
+        let mut state = self.state.clone();
+        for handle in handles {
+            state.owned.remove(handle);
+        }
+        if state == self.state {
+            return Ok(());
+        }
+        self.store.save(&state)?;
+        self.state = state;
+        Ok(())
     }
 
     /// Starts the handshake and returns the first transfer.
@@ -634,9 +944,17 @@ impl Plugin {
                 let step = run.on_io_result(reply);
                 self.after_enrol_step(*run, step)
             }
+            Job::Deleting(mut run) => {
+                let step = run.on_io_result(reply);
+                self.after_delete_step(*run, step)
+            }
             Job::Closing(mut run) => {
                 let step = run.on_io_result(reply);
                 self.after_close_step(run, step)
+            }
+            Job::Refusing(mut run, outcome) => {
+                let step = run.on_io_result(reply);
+                self.after_refusal_step(run, outcome, step)
             }
             other => {
                 self.job = other;
@@ -774,12 +1092,7 @@ impl Plugin {
         self.reported = Reported::default();
         self.payload = None;
         self.matched = None;
-        let mut run = EnrolRun::new(EnrolAndBind::new(
-            session,
-            ivs.enrol,
-            ivs.confirmation_capture,
-            ivs.matching,
-        ));
+        let mut run = EnrolRun::new(session, ivs);
         let step = run.start();
         self.after_enrol_step(run, step)
     }
@@ -818,7 +1131,7 @@ impl Plugin {
                 self.job = Job::Finished;
                 Step::Finished(Outcome::ok())
             }
-            Job::Opening(_) | Job::Closing(_) => {
+            Job::Opening(_) | Job::Closing(_) | Job::Refusing(..) => {
                 self.job = Job::Finished;
                 Step::Finished(Outcome {
                     kind: OutcomeKind::Ok,
@@ -846,6 +1159,13 @@ impl Plugin {
                     message: "cv3: close requested during an enrolment".to_owned(),
                 })
             }
+            Job::Deleting(_) => {
+                self.job = Job::Finished;
+                Step::Finished(Outcome {
+                    kind: OutcomeKind::Ok,
+                    message: "cv3: close requested during a delete".to_owned(),
+                })
+            }
         }
     }
 
@@ -855,14 +1175,172 @@ impl Plugin {
                 self.job = Job::Opening(Box::new(run));
                 Step::transfer(transfer)
             }
-            OpenStep::Opened(session) => {
-                self.job = Job::Session(session);
-                Step::Finished(Outcome::ok())
-            }
+            OpenStep::Opened(session) => self.admit(session),
             OpenStep::Failed(outcome) => {
                 self.job = Job::Finished;
                 Step::Finished(outcome)
             }
+        }
+    }
+
+    /// Keeps an opened session only when the sensor is the chip this host pinned.
+    ///
+    /// A sensor with another identity key, or a host record that cannot be read, is closed again
+    /// and the open fails: nothing is matched against a device the host cannot recognise.
+    fn admit(&mut self, session: Session) -> Step {
+        let refusal = match self.store.load() {
+            Err(error) => Some(format!(
+                "cv3: refusing the sensor, the host state is unreadable: {error}. Restore it, or \
+                 remove it and the prints under {PRINT_FILES} as root, then enrol again"
+            )),
+            Ok(state) => match state.check_device(&session.device_key_digest()) {
+                DeviceCheck::Mismatch => Some(format!(
+                    "cv3: refusing the sensor: its identity key is not the pinned one. If the \
+                     sensor or system board was replaced, remove {}/{} and the prints under \
+                     {PRINT_FILES} as root, then enrol again",
+                    crate::store::DEFAULT_DIR,
+                    crate::store::FILE_NAME,
+                )),
+                DeviceCheck::Pinned | DeviceCheck::Unpinned => {
+                    self.state = state;
+                    None
+                }
+            },
+        };
+        match refusal {
+            None => {
+                self.job = Job::Session(session);
+                Step::Finished(Outcome::ok())
+            }
+            Some(message) => {
+                let handle = session.handle;
+                drop(session);
+                let mut run = CloseRun::new(handle);
+                let step = run.start();
+                self.after_refusal_step(run, Outcome::error(OutcomeKind::Proto, message), step)
+            }
+        }
+    }
+
+    fn after_refusal_step(&mut self, run: CloseRun, outcome: Outcome, step: CloseStep) -> Step {
+        match step {
+            CloseStep::Transfer(transfer) => {
+                self.job = Job::Refusing(run, outcome);
+                Step::transfer(transfer)
+            }
+            CloseStep::Finished(_) => {
+                self.job = Job::Finished;
+                Step::Finished(outcome)
+            }
+        }
+    }
+
+    fn after_delete_step(&mut self, mut run: DeleteRun, step: DeleteStep) -> Step {
+        match step {
+            DeleteStep::Transfer(transfer) => {
+                self.job = Job::Deleting(Box::new(run));
+                Step::transfer(transfer)
+            }
+            DeleteStep::Finished {
+                output: Ok(deleted),
+                ..
+            } => {
+                if deleted.is_removed() {
+                    run.removed.push(run.handle);
+                } else if !deleted.with_body {
+                    // A reply without a body says nothing about the template: keep it recorded.
+                    run.unconfirmed.push(run.handle);
+                } else {
+                    run.refused.push((run.handle, deleted.status));
+                }
+                match run.next(deleted.session) {
+                    Ok(step) => self.after_delete_step(run, step),
+                    Err(session) => {
+                        self.job = Job::Session(session);
+                        self.finish_deletes(run, None)
+                    }
+                }
+            }
+            DeleteStep::Finished {
+                output: Err(error),
+                failure,
+            } => {
+                // The delete tore the session down before reporting.
+                self.job = Job::Finished;
+                let outcome = match &error {
+                    ObjectError::Transport(transport) => transport_outcome(transport, failure),
+                    ObjectError::Cancelled => {
+                        Outcome::error(OutcomeKind::Cancelled, "cv3: the delete was cancelled")
+                    }
+                    other => Outcome::error(
+                        io_kind(failure, OutcomeKind::Proto),
+                        format!(
+                            "cv3: deleting template {:#010x} failed: {other}",
+                            run.handle
+                        ),
+                    ),
+                };
+                self.finish_deletes(run, Some(outcome))
+            }
+        }
+    }
+
+    /// Records what a delete run removed and reports its outcome.
+    fn finish_deletes(&mut self, run: DeleteRun, failure: Option<Outcome>) -> Step {
+        let saved = self.forget_owned(&run.removed);
+        if let DeletePurpose::Cleanup(outcome) = run.purpose {
+            // A template the sensor kept, or may have kept, stays recorded, bound to this
+            // session's sensor, so a later clear removes it. The enrolment's own failure is what
+            // the client must hear about.
+            let kept: Vec<u32> = run
+                .refused
+                .iter()
+                .map(|(handle, _)| *handle)
+                .chain(run.unconfirmed.iter().copied())
+                .chain(failure.is_some().then_some(run.handle))
+                .chain(run.queue.iter().copied())
+                .collect();
+            let _ = self.record_owned(&kept, run.device);
+            return Step::Finished(outcome);
+        }
+        if let Some(outcome) = failure {
+            return Step::Finished(outcome);
+        }
+        if let Some(handle) = run.queue.front() {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                format!(
+                    "cv3: template {handle:#010x} was not deleted because OS randomness was not \
+                     available"
+                ),
+            ));
+        }
+        if let Some((handle, status)) = run.refused.first() {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::Proto,
+                format!(
+                    "cv3: the sensor refused to delete template {handle:#010x} with status \
+                     {status:#04x}"
+                ),
+            ));
+        }
+        if let Some(handle) = run.unconfirmed.first() {
+            return Step::Finished(Outcome::error(
+                OutcomeKind::Proto,
+                format!(
+                    "cv3: the sensor's reply to deleting template {handle:#010x} had no body; the \
+                     template stays recorded and a later clear deletes it"
+                ),
+            ));
+        }
+        match saved {
+            Ok(()) => Step::Finished(Outcome::ok()),
+            Err(error) => Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                format!(
+                    "cv3: the template was deleted but the host state was not updated: {error}"
+                ),
+            )),
         }
     }
 
@@ -896,8 +1374,13 @@ impl Plugin {
                 Ok(Verification { verdict, session }) => {
                     // The session stays open and usable for the next operation: a no-match is a
                     // result, not a failure, and verify never closes the session itself.
+                    let device = session.device_key_digest();
                     self.job = Job::Session(session);
                     if print.accepts(&verdict) {
+                        // A print enrolled before the host kept a record is adopted at its first
+                        // match: the pinned chip just proved it holds the template. Failing to
+                        // write the record must not turn a match into a failure.
+                        let _ = self.record_owned(&[print.match_id()], device);
                         Step::Finished(Outcome::ok())
                     } else {
                         Step::Finished(Outcome::error(
@@ -935,10 +1418,18 @@ impl Plugin {
                 output,
                 failure: io_failure,
             } => match output {
-                Ok(IdentifyOutcome::Matched { index, session, .. }) => {
+                Ok(IdentifyOutcome::Matched {
+                    index,
+                    session,
+                    verdict,
+                }) => {
                     // The session stays open for the next operation; the shim reports the print at
                     // this gallery position, which is the exact object libfprint handed us.
+                    let device = session.device_key_digest();
                     self.job = Job::Session(session);
+                    if let Some(handle) = verdict.matched_handle {
+                        let _ = self.record_owned(&[handle], device);
+                    }
                     self.matched = Some(index);
                     Step::Finished(Outcome::ok())
                 }
@@ -982,11 +1473,13 @@ impl Plugin {
                 self.job = Job::Enrolling(Box::new(run));
                 Step::transfer(transfer)
             }
+            EnrolStep::Committed(template) => self.after_commit(run, *template),
             EnrolStep::Finished {
                 output,
                 failure: io_failure,
             } => match output {
                 Ok(bound) => {
+                    // The template was recorded when the sensor committed it.
                     self.payload = Some(bound.payload_bytes());
                     // The session stays open and usable for the next operation.
                     self.job = Job::Session(bound.session);
@@ -994,13 +1487,63 @@ impl Plugin {
                 }
                 Err(failure) => {
                     let outcome = outcome_from_bind(&failure, io_failure);
-                    self.job = match failure.session {
-                        Some(session) => Job::Session(session),
-                        None => Job::Finished,
-                    };
-                    Step::Finished(outcome)
+                    match (failure.session, failure.committed_handle) {
+                        (Some(session), Some(handle)) => {
+                            // The sensor kept a template no print will name: delete it now.
+                            self.job = Job::Session(session);
+                            self.start_deletes(
+                                VecDeque::from([handle]),
+                                DeletePurpose::Cleanup(outcome),
+                            )
+                        }
+                        (session, _) => {
+                            // A committed template without a session stays recorded from its
+                            // commit, so a later clear removes it.
+                            self.job = match session {
+                                Some(session) => Job::Session(session),
+                                None => Job::Finished,
+                            };
+                            Step::Finished(outcome)
+                        }
+                    }
                 }
             },
+        }
+    }
+
+    /// Records the committed handle, bound to this session's sensor, before the confirmation
+    /// capture is sent. A template the host cannot record as its own could never be deleted by it
+    /// again, so it is removed on the same session instead of confirmed.
+    fn after_commit(&mut self, mut run: EnrolRun, template: EnrolledTemplate) -> Step {
+        let Some(handle) = template.handle else {
+            // A committed template the sensor did not name cannot be matched; the session is
+            // still valid for the next operation.
+            let failure = EnrolFailure {
+                error: BindError::NoCommitHandle,
+                session: None,
+                committed_handle: None,
+            };
+            let outcome = outcome_from_bind(&failure, None);
+            self.job = Job::Session(template.session);
+            return Step::Finished(outcome);
+        };
+        let device = template.session.device_key_digest();
+        match self.record_owned(&[handle], device) {
+            Ok(()) => {
+                let step = run.confirm(template);
+                self.after_enrol_step(run, step)
+            }
+            Err(error) => {
+                self.job = Job::Session(template.session);
+                let outcome = Outcome::error(
+                    OutcomeKind::General,
+                    format!(
+                        "cv3: the new print was not stored because the host state could not be \
+                         written: {error}"
+                    ),
+                );
+                self.start_deletes(VecDeque::from([handle]), DeletePurpose::Cleanup(outcome))
+            }
         }
     }
 
@@ -2077,6 +2620,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_cleanup_delete_records_the_committed_template() {
+        let key = session_key();
+        let mut plugin = opened_with(private_store("cleanup-refused"));
+
+        let mut enrol = enrol_script(&key, 1);
+        enrol.truncate(enrol.len() - 7);
+        push_confirmation(&mut enrol, &key, 0, 0);
+        enrol.extend(delete_reply(&key, 0x0E));
+
+        let (step, _, _) = drive_enrol(&mut plugin, &mut enrol);
+        assert!(enrol.is_empty(), "the delete reply was consumed");
+        assert!(
+            matches!(&step, Step::Finished(outcome) if outcome.kind == OutcomeKind::General),
+            "{step:?}"
+        );
+        assert!(
+            plugin.host_state().owns(COMMIT_HANDLE),
+            "a template the sensor kept is recorded so a later clear removes it"
+        );
+        assert_eq!(plugin.take_payload(), None, "nothing is stored");
+    }
+
+    #[test]
     fn a_confirmation_that_does_not_match_fails_without_a_payload_and_keeps_the_session() {
         let key = session_key();
         let mut script: VecDeque<IoReply> = [
@@ -2093,8 +2659,26 @@ mod tests {
         // Replace the confirmation match with a no-match.
         enrol.truncate(enrol.len() - 7);
         push_confirmation(&mut enrol, &key, 0, 0);
+        // The committed template no print will name is deleted on the same session.
+        enrol.extend(reply(wrapped_reply(
+            &key,
+            cmd::DELETE_OBJECT,
+            attr::CAPTURE,
+            &[],
+        )));
 
-        let (step, _, _) = drive_enrol(&mut plugin, &mut enrol);
+        let (step, transfers, _) = drive_enrol(&mut plugin, &mut enrol);
+        assert!(enrol.is_empty(), "the delete reply was consumed");
+        let delete = transfers
+            .iter()
+            .rev()
+            .find(|transfer| command_of_opt(transfer) == Some(cmd::DELETE_OBJECT))
+            .expect("the committed template is deleted");
+        assert_eq!(command_of(delete), cmd::DELETE_OBJECT);
+        assert!(
+            !plugin.host_state().owns(COMMIT_HANDLE),
+            "a deleted template is not recorded as owned"
+        );
         match step {
             Step::Finished(outcome) => {
                 assert_eq!(outcome.kind, OutcomeKind::General);
@@ -2104,7 +2688,7 @@ mod tests {
                     outcome.message
                 );
                 assert!(
-                    outcome.message.contains("cannot identify or remove it yet"),
+                    outcome.message.contains("may remain on the sensor"),
                     "the message names the remaining template: {}",
                     outcome.message
                 );
@@ -2155,7 +2739,7 @@ mod tests {
                 assert_eq!(outcome.kind, OutcomeKind::Proto);
                 assert!(outcome.message.contains("0x6e"), "{}", outcome.message);
                 assert!(
-                    outcome.message.contains("cannot identify or remove it yet"),
+                    outcome.message.contains("may remain on the sensor"),
                     "{}",
                     outcome.message
                 );
@@ -2214,7 +2798,7 @@ mod tests {
                 );
                 assert!(outcome.message.contains("cancelled"), "{}", outcome.message);
                 assert!(
-                    outcome.message.contains("cannot identify or remove it yet"),
+                    outcome.message.contains("may remain on the sensor"),
                     "{}",
                     outcome.message
                 );
@@ -3611,5 +4195,434 @@ mod tests {
             other => panic!("expected a finished identification, got {other:?}"),
         }
         assert!(transfers.is_empty());
+    }
+
+    // ---- Ownership, pinning and deletion ---------------------------------------------------
+
+    fn private_store(name: &str) -> StateStore {
+        let dir =
+            std::env::temp_dir().join(format!("cv3-tod-plugin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        StateStore::at(dir)
+    }
+
+    fn open_script() -> VecDeque<IoReply> {
+        [
+            reply(challenge_reply(0)),
+            reply(response_reply(0)),
+            reply(open_reply(0)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn pinned_device() -> [u8; 32] {
+        cv3_core::crypto::sha256(&device_public())
+    }
+
+    fn opened_with(store: StateStore) -> Plugin {
+        let mut plugin = Plugin::with_store(store);
+        let (step, _) = open_run(&mut plugin, &mut open_script());
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        plugin
+    }
+
+    fn delete_reply(key: &[u8; SESSION_KEY_LEN], status: u32) -> Vec<IoReply> {
+        reply(wrapped_reply_status(
+            key,
+            cmd::DELETE_OBJECT,
+            attr::CAPTURE,
+            status,
+            &[],
+        ))
+    }
+
+    #[test]
+    fn a_sensor_with_another_identity_key_is_closed_and_refused() {
+        let store = private_store("mismatch");
+        let mut state = HostState {
+            device: Some([0x11; 32]),
+            ..HostState::default()
+        };
+        state.owned.insert(COMMIT_HANDLE);
+        store.save(&state).expect("the record is written");
+
+        let mut plugin = Plugin::with_store(store.clone());
+        let mut script = open_script();
+        script.extend(empty_reply());
+        let (step, transfers) = open_run(&mut plugin, &mut script);
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::Proto);
+                assert!(
+                    outcome.message.contains("identity key"),
+                    "{}",
+                    outcome.message
+                );
+                assert!(
+                    outcome.message.len() < crate::ffi::MESSAGE_LEN,
+                    "the recovery advice reaches the client whole: {}",
+                    outcome.message
+                );
+            }
+            other => panic!("expected a refused open, got {other:?}"),
+        }
+        assert_eq!(
+            last_out(&transfers),
+            Some(cmd::CLOSE_SESSION),
+            "the opened handle is released before the refusal is reported"
+        );
+        assert!(script.is_empty());
+        assert_eq!(
+            plugin.verify_start_with(&bound_payload(COMMIT_HANDLE), verify_ivs()),
+            Step::Finished(Outcome::error(
+                OutcomeKind::General,
+                "cv3: verification needs an open sensor session"
+            )),
+            "nothing can be matched on a refused sensor"
+        );
+        assert_eq!(store.load(), Ok(state), "a refusal changes nothing on disk");
+    }
+
+    #[test]
+    fn the_pinned_sensor_opens_and_a_damaged_record_refuses_it() {
+        let store = private_store("pinned");
+        store
+            .save(&HostState {
+                device: Some(pinned_device()),
+                ..HostState::default()
+            })
+            .expect("the record is written");
+        let _ = opened_with(store.clone());
+
+        let damaged = private_store("damaged");
+        std::fs::create_dir_all(
+            std::env::temp_dir().join(format!("cv3-tod-plugin-damaged-{}", std::process::id())),
+        )
+        .expect("created");
+        std::fs::write(
+            std::env::temp_dir()
+                .join(format!("cv3-tod-plugin-damaged-{}", std::process::id()))
+                .join(crate::store::FILE_NAME),
+            b"not a record",
+        )
+        .expect("written");
+        let mut plugin = Plugin::with_store(damaged);
+        let mut script = open_script();
+        script.extend(empty_reply());
+        let (step, transfers) = open_run(&mut plugin, &mut script);
+        assert!(
+            matches!(&step, Step::Finished(outcome) if outcome.kind == OutcomeKind::Proto
+                && outcome.message.contains(crate::store::FILE_NAME)
+                && outcome.message.len() < crate::ffi::MESSAGE_LEN),
+            "{step:?}"
+        );
+        assert_eq!(last_out(&transfers), Some(cmd::CLOSE_SESSION));
+    }
+
+    #[test]
+    fn a_successful_enrolment_records_the_template_and_pins_the_sensor() {
+        let key = session_key();
+        let store = private_store("enrol");
+        let mut plugin = opened_with(store.clone());
+        let (step, _, _) = drive_enrol(&mut plugin, &mut enrol_script(&key, 1));
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE));
+        assert_eq!(state.device, Some(pinned_device()));
+    }
+
+    #[test]
+    fn the_committed_handle_is_recorded_before_the_confirmation_capture_is_sent() {
+        let key = session_key();
+        let store = private_store("commit-first");
+        let mut plugin = opened_with(store.clone());
+        let mut script = enrol_script(&key, 1);
+        let mut step = plugin.enrol_start_with(enroled_ivs());
+        let mut committed = false;
+        let mut checked = false;
+        while let Step::Transfer(transfer) = step {
+            match command_of_opt(&transfer) {
+                Some(cmd::COMMIT_ENROLMENT) => committed = true,
+                Some(cmd::ARM_CAPTURE) if committed && !checked => {
+                    let state = store.load().expect("the record reads back");
+                    assert!(state.owns(COMMIT_HANDLE), "recorded before the touch");
+                    assert_eq!(state.device, Some(pinned_device()), "bound to this sensor");
+                    checked = true;
+                }
+                _ => {}
+            }
+            step = plugin.on_transfer(script.pop_front().expect("a scripted result"));
+        }
+        assert!(
+            checked,
+            "the confirmation capture was armed after the commit"
+        );
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        assert!(script.is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_record_deletes_the_committed_template_instead_of_confirming() {
+        use std::os::unix::fs::PermissionsExt;
+        let key = session_key();
+        let dir =
+            std::env::temp_dir().join(format!("cv3-tod-plugin-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("created");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            // Running with privileges that ignore directory modes: nothing to observe.
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut plugin = opened_with(StateStore::at(&dir));
+        let mut script = enrol_script(&key, 1);
+        script.truncate(script.len() - 7);
+        script.extend(delete_reply(&key, 0));
+
+        let (step, transfers, _) = drive_enrol(&mut plugin, &mut script);
+        assert!(script.is_empty(), "the delete reply was consumed");
+        let after_commit: Vec<u16> = transfers
+            .iter()
+            .filter_map(command_of_opt)
+            .skip_while(|command| *command != cmd::COMMIT_ENROLMENT)
+            .skip(1)
+            .collect();
+        assert_eq!(
+            after_commit,
+            [cmd::DELETE_OBJECT],
+            "no confirmation capture, only the same-session delete"
+        );
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::General);
+                assert!(
+                    outcome.message.contains("could not be written"),
+                    "{}",
+                    outcome.message
+                );
+            }
+            other => panic!("expected a failed enrolment, got {other:?}"),
+        }
+        assert_eq!(plugin.take_payload(), None, "nothing is stored");
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirmation_that_loses_its_session_leaves_the_commit_recorded_and_pinned() {
+        let key = session_key();
+        let store = private_store("commit-lost");
+        let mut plugin = opened_with(store.clone());
+        let mut script = enrol_script(&key, 1);
+        script.truncate(script.len() - 7);
+        script.push_back(IoReply::Failed(IoFailure::Timeout));
+        script.extend(empty_reply());
+        script.extend(empty_reply());
+
+        let (step, _, _) = drive_enrol(&mut plugin, &mut script);
+        assert!(matches!(step, Step::Finished(ref outcome) if outcome.kind != OutcomeKind::Ok));
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE), "a later clear removes it");
+        assert_eq!(
+            state.device,
+            Some(pinned_device()),
+            "bound to the committing sensor"
+        );
+    }
+
+    #[test]
+    fn a_delete_answered_without_a_body_keeps_the_template_recorded() {
+        let key = session_key();
+        let store = private_store("delete-empty");
+        let mut state = HostState {
+            device: Some(pinned_device()),
+            ..HostState::default()
+        };
+        state.owned.insert(COMMIT_HANDLE);
+        store.save(&state).expect("the record is written");
+        let mut plugin = opened_with(store.clone());
+
+        let mut script: VecDeque<IoReply> = empty_reply().into_iter().collect();
+        let first = plugin.delete_start(&bound_payload(COMMIT_HANDLE));
+        let (step, transfers) = drive(&mut plugin, first, &mut script);
+        assert!(script.is_empty());
+        assert_eq!(last_out(&transfers), Some(cmd::DELETE_OBJECT));
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::Proto);
+                assert!(outcome.message.contains("no body"), "{}", outcome.message);
+            }
+            other => panic!("expected an unconfirmed delete, got {other:?}"),
+        }
+        assert_eq!(store.load(), Ok(state), "the handle stays recorded");
+
+        // The session survived, so a clear retries the same handle.
+        let mut script: VecDeque<IoReply> = delete_reply(&key, 0).into_iter().collect();
+        let first = plugin.clear_start();
+        let (step, _) = drive(&mut plugin, first, &mut script);
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        assert!(store.load().expect("reads back").owned.is_empty());
+    }
+
+    #[test]
+    fn a_cleanup_delete_answered_without_a_body_keeps_the_commit_recorded() {
+        let key = session_key();
+        let store = private_store("cleanup-empty");
+        let mut plugin = opened_with(store.clone());
+        let mut enrol = enrol_script(&key, 1);
+        enrol.truncate(enrol.len() - 7);
+        push_confirmation(&mut enrol, &key, 0, 0);
+        enrol.extend(empty_reply());
+
+        let (step, _, _) = drive_enrol(&mut plugin, &mut enrol);
+        assert!(enrol.is_empty());
+        assert!(
+            matches!(&step, Step::Finished(outcome) if outcome.kind == OutcomeKind::General),
+            "{step:?}"
+        );
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE));
+        assert_eq!(state.device, Some(pinned_device()));
+    }
+
+    #[test]
+    fn a_verified_print_from_before_the_record_is_adopted() {
+        let key = session_key();
+        let store = private_store("adopt");
+        let mut plugin = opened_with(store.clone());
+        let mut script = VecDeque::new();
+        push_confirmation(&mut script, &key, 1, COMMIT_HANDLE);
+        let (step, _) = drive_verify(&mut plugin, &bound_payload(COMMIT_HANDLE), &mut script);
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        let state = store.load().expect("the record reads back");
+        assert!(state.owns(COMMIT_HANDLE));
+        assert_eq!(state.device, Some(pinned_device()));
+    }
+
+    #[test]
+    fn deleting_a_print_deletes_its_template_and_forgets_it() {
+        let key = session_key();
+        let store = private_store("delete");
+        let mut state = HostState {
+            device: Some(pinned_device()),
+            ..HostState::default()
+        };
+        state.owned.extend([COMMIT_HANDLE, 0x0000_0007]);
+        store.save(&state).expect("the record is written");
+        let mut plugin = opened_with(store.clone());
+
+        let mut script: VecDeque<IoReply> = delete_reply(&key, 0).into_iter().collect();
+        let first = plugin.delete_start(&bound_payload(COMMIT_HANDLE));
+        let (step, transfers) = drive(&mut plugin, first, &mut script);
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        assert_eq!(last_out(&transfers), Some(cmd::DELETE_OBJECT));
+        let after = store.load().expect("the record reads back");
+        assert!(!after.owns(COMMIT_HANDLE));
+        assert!(after.owns(7), "other templates stay recorded");
+
+        // The session is still open: a template the sensor no longer holds counts as deleted.
+        let mut script: VecDeque<IoReply> = delete_reply(&key, STATUS_NO_SUCH_OBJECT)
+            .into_iter()
+            .collect();
+        let first = plugin.delete_start(&bound_payload(7));
+        let (step, _) = drive(&mut plugin, first, &mut script);
+        assert_eq!(step, Step::Finished(Outcome::ok()));
+        assert!(store.load().expect("reads back").owned.is_empty());
+    }
+
+    #[test]
+    fn a_refused_delete_is_a_protocol_error_and_keeps_the_record() {
+        let key = session_key();
+        let store = private_store("refused");
+        let mut plugin = opened_with(store.clone());
+        let mut script: VecDeque<IoReply> = delete_reply(&key, 0x0E).into_iter().collect();
+        let first = plugin.delete_start(&bound_payload(COMMIT_HANDLE));
+        let (step, _) = drive(&mut plugin, first, &mut script);
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::Proto);
+                assert!(outcome.message.contains("0x0e"), "{}", outcome.message);
+            }
+            other => panic!("expected a refused delete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_delete_of_a_foreign_record_sends_nothing() {
+        let store = private_store("foreign");
+        let mut plugin = opened_with(store);
+        assert!(matches!(
+            plugin.delete_start(b"not a cv3 record"),
+            Step::Finished(Outcome {
+                kind: OutcomeKind::DataInvalid,
+                ..
+            })
+        ));
+        assert!(matches!(
+            plugin.delete_start(&[]),
+            Step::Finished(Outcome {
+                kind: OutcomeKind::DataNotFound,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn clearing_deletes_exactly_the_templates_this_host_recorded() {
+        let key = session_key();
+        let store = private_store("clear");
+        let mut state = HostState {
+            device: Some(pinned_device()),
+            ..HostState::default()
+        };
+        state.owned.extend([0x10, 0x20, 0x30]);
+        store.save(&state).expect("the record is written");
+        let mut plugin = opened_with(store.clone());
+
+        let mut script: VecDeque<IoReply> = [
+            delete_reply(&key, 0),
+            delete_reply(&key, STATUS_NO_SUCH_OBJECT),
+            delete_reply(&key, 0x0E),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let first = plugin.clear_start();
+        let (step, transfers) = drive(&mut plugin, first, &mut script);
+        assert!(script.is_empty());
+        assert_eq!(
+            transfers
+                .iter()
+                .filter_map(command_of_opt)
+                .collect::<Vec<_>>(),
+            [cmd::DELETE_OBJECT; 3],
+            "one delete per recorded template and nothing else"
+        );
+        match step {
+            Step::Finished(outcome) => {
+                assert_eq!(outcome.kind, OutcomeKind::Proto, "one template was refused");
+                assert!(
+                    outcome.message.contains("0x00000030"),
+                    "{}",
+                    outcome.message
+                );
+            }
+            other => panic!("expected a finished clear, got {other:?}"),
+        }
+        let after = store.load().expect("the record reads back");
+        assert_eq!(
+            after.owned.into_iter().collect::<Vec<_>>(),
+            [0x30],
+            "only the refused template stays recorded"
+        );
+
+        // Nothing recorded: a clear sends nothing at all.
+        let empty = private_store("clear-empty");
+        let mut plugin = opened_with(empty);
+        assert_eq!(plugin.clear_start(), Step::Finished(Outcome::ok()));
     }
 }

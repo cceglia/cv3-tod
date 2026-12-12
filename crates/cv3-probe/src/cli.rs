@@ -18,6 +18,10 @@ use cv3_core::crypto::BLOCK_LEN;
 use cv3_core::enrol::{Enrol, EnrolError, EnrolledTemplate, MAX_ACCEPTED_SAMPLES, TemplateSource};
 use cv3_core::handshake::{Handshake, HandshakeError};
 use cv3_core::inventory::{Inventory, InventoryError, InventoryReply, scan_tlv};
+use cv3_core::objects::{
+    ALL_OBJECT_TYPES, DEFAULT_LIST_CAPACITY, DeleteObject, Deleted, EnumerateObjects, ObjectError,
+    ObjectList,
+};
 use cv3_core::proto::cmd;
 use cv3_core::session::{
     CloseError, CloseSession, OpenError, OpenSession, Session, Teardown, TeardownError,
@@ -60,6 +64,8 @@ const USAGE: &str = "usage: cvctl devices
        cvctl close [--hex] [--record <file>]
        cvctl capture [--hex]
        cvctl inventory [--hex]
+       cvctl objects [--type <u16>] [--hex]
+       cvctl delete-object --handle <u32> [--hex]
        cvctl enroll [--commit-sample-hash] [--show-commit] [--hex]
        cvctl enroll-then-verify [--commit-sample-hash] [--show-commit] [--command <2f|72|73>] [--handle <u32>]... [--hex]
        cvctl verify [--template <40 hex>] [--handle <u32>]... [--command <2f|72|73>] [--hex]
@@ -88,6 +94,14 @@ enum Command<'a> {
     },
     Inventory {
         hex: bool,
+    },
+    Objects {
+        hex: bool,
+        object_type: u16,
+    },
+    DeleteObject {
+        hex: bool,
+        handle: u32,
     },
     Enroll {
         hex: bool,
@@ -136,6 +150,7 @@ struct Flags<'a> {
     show_commit: bool,
     handles: Vec<u32>,
     command: Option<u16>,
+    object_type: Option<u16>,
 }
 
 /// Which optional flags a subcommand accepts. Every one defaults to refused, so a flag on the
@@ -152,6 +167,7 @@ struct Accepted {
     show_commit: bool,
     handle: bool,
     command: bool,
+    object_type: bool,
 }
 
 /// Parses the command line by hand: no dependency, and every unknown or repeated flag is a usage
@@ -210,6 +226,35 @@ fn parse(args: &[String]) -> Option<Command<'_>> {
         "inventory" => {
             let flags = parse_flags(rest, Accepted::default())?;
             Some(Command::Inventory { hex: flags.hex })
+        }
+        "objects" => {
+            let flags = parse_flags(
+                rest,
+                Accepted {
+                    object_type: true,
+                    ..Accepted::default()
+                },
+            )?;
+            Some(Command::Objects {
+                hex: flags.hex,
+                object_type: flags.object_type.unwrap_or(ALL_OBJECT_TYPES),
+            })
+        }
+        "delete-object" => {
+            let flags = parse_flags(
+                rest,
+                Accepted {
+                    handle: true,
+                    ..Accepted::default()
+                },
+            )?;
+            match flags.handles.as_slice() {
+                [handle] => Some(Command::DeleteObject {
+                    hex: flags.hex,
+                    handle: *handle,
+                }),
+                _ => None,
+            }
         }
         "enroll" => {
             let flags = parse_flags(
@@ -307,6 +352,7 @@ fn parse_flags<'a>(args: &'a [String], accepted: Accepted) -> Option<Flags<'a>> 
         show_commit: false,
         handles: Vec::new(),
         command: None,
+        object_type: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -342,6 +388,10 @@ fn parse_flags<'a>(args: &'a [String], accepted: Accepted) -> Option<Flags<'a>> 
                 for text in args.get(index)?.split(',') {
                     flags.handles.push(parse_handle(text)?);
                 }
+            }
+            "--type" if accepted.object_type && flags.object_type.is_none() => {
+                index += 1;
+                flags.object_type = Some(args.get(index)?.parse().ok()?);
             }
             "--command" if accepted.command && flags.command.is_none() => {
                 index += 1;
@@ -420,6 +470,22 @@ pub fn run(
         Some(Command::Close { hex, record }) => close(backend, shutdown, hex, record, out, err),
         Some(Command::Capture { hex }) => capture(backend, shutdown, hex, out, err),
         Some(Command::Inventory { hex }) => inventory(backend, shutdown, hex, out, err),
+        Some(Command::Objects { hex, object_type }) => object_command(
+            backend,
+            shutdown,
+            hex,
+            ObjectRequest::List(object_type),
+            out,
+            err,
+        ),
+        Some(Command::DeleteObject { hex, handle }) => object_command(
+            backend,
+            shutdown,
+            hex,
+            ObjectRequest::Delete(handle),
+            out,
+            err,
+        ),
         Some(Command::Enroll {
             hex,
             commit_sample_hash,
@@ -734,6 +800,11 @@ fn handshake(
             let _ = writeln!(out, "device nonce {} bytes", session.device_nonce_len);
             let _ = writeln!(out, "host nonce {} bytes", session.host_nonce_len);
             let _ = writeln!(out, "host public key {}", hex(&run.host_public));
+            let _ = writeln!(
+                out,
+                "device key sha256 {}",
+                hex(&session.device_key_digest())
+            );
             let _ = writeln!(out, "key fingerprint {}", hex(&session.key().fingerprint()));
             if show_key {
                 let _ = writeln!(out, "key {}", hex(session.key().as_bytes()));
@@ -1086,6 +1157,192 @@ fn inventory(
         Err(InventoryFailure::Inventory(error)) => {
             let _ = writeln!(err, "cvctl: inventory failed: {error}");
             inventory_error_code(&error)
+        }
+    };
+    signalled_exit(shutdown, err, code)
+}
+
+/// Where an object-store run stopped.
+enum ObjectFailure {
+    Handshake(HandshakeError),
+    Open(OpenError),
+    Object(ObjectError),
+}
+
+/// What an object-store run asks for.
+#[derive(Clone, Copy)]
+enum ObjectRequest {
+    /// List the handles of one object type (`0` for every type).
+    List(u16),
+    /// Delete one object.
+    Delete(u32),
+}
+
+/// What an object-store run reports, after its session has been torn down.
+enum ObjectReport {
+    Listed(Vec<u32>),
+    ListRefused {
+        status: u32,
+        plaintext: Option<Vec<u8>>,
+    },
+    Deleted {
+        handle: u32,
+        status: u32,
+        with_body: bool,
+    },
+}
+
+/// Opens the secure session, lists the store or deletes one object, then tears the session down.
+fn object_over(
+    transport: &mut dyn Transport,
+    secrets: RunSecrets,
+    open_iv: [u8; BLOCK_LEN],
+    command_iv: [u8; BLOCK_LEN],
+    request: ObjectRequest,
+) -> Result<(ObjectReport, Result<(), TeardownError>), ObjectFailure> {
+    let run = handshake_over(transport, secrets, true).map_err(ObjectFailure::Handshake)?;
+    let mut open = OpenSession::new(run.session, open_iv);
+    let session = drive(&mut open, transport).map_err(ObjectFailure::Open)?;
+
+    let (report, session) = match request {
+        ObjectRequest::List(object_type) => {
+            let mut list =
+                EnumerateObjects::with(session, command_iv, object_type, DEFAULT_LIST_CAPACITY);
+            match drive(&mut list, transport) {
+                Ok(ObjectList::Listed { handles, session }) => {
+                    (ObjectReport::Listed(handles), session)
+                }
+                Ok(ObjectList::Refused {
+                    status,
+                    plaintext,
+                    session,
+                }) => (ObjectReport::ListRefused { status, plaintext }, session),
+                Err(error) => return Err(ObjectFailure::Object(error)),
+            }
+        }
+        ObjectRequest::Delete(handle) => match drive(
+            &mut DeleteObject::new(session, command_iv, handle),
+            transport,
+        ) {
+            Ok(Deleted {
+                status,
+                with_body,
+                session,
+            }) => (
+                ObjectReport::Deleted {
+                    handle,
+                    status,
+                    with_body,
+                },
+                session,
+            ),
+            Err(error) => return Err(ObjectFailure::Object(error)),
+        },
+    };
+    let mut teardown = Teardown::new(session.handle);
+    drop(session);
+    Ok((report, drive(&mut teardown, transport)))
+}
+
+/// Lists the sensor's object handles (`0x0D`) or deletes one (`0x0A`).
+fn object_command(
+    backend: &mut dyn UsbBackend,
+    shutdown: &dyn Shutdown,
+    dump_hex: bool,
+    request: ObjectRequest,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let (open_iv, command_iv) = match (random_iv(), random_iv()) {
+        (Ok(open), Ok(command)) => (open, command),
+        (Err(error), _) | (_, Err(error)) => {
+            let _ = writeln!(err, "cvctl: {error}");
+            return EXIT_OTHER;
+        }
+    };
+    let mut channel = match open_for_command(backend, shutdown, err) {
+        Ok(channel) => channel,
+        Err(error) => {
+            report(&error, err);
+            return error.exit_code();
+        }
+    };
+    let secrets = match RunSecrets::generate() {
+        Ok(secrets) => secrets,
+        Err(error) => {
+            let _ = writeln!(err, "cvctl: {error}");
+            return EXIT_OTHER;
+        }
+    };
+    let name = match request {
+        ObjectRequest::List(_) => "objects",
+        ObjectRequest::Delete(_) => "delete-object",
+    };
+    let (outcome, _) = with_transport(&mut channel, name, None, dump_hex, err, |transport| {
+        object_over(transport, secrets, open_iv, command_iv, request)
+    });
+
+    let code = match outcome {
+        Ok((report, teardown)) => {
+            let code = match report {
+                ObjectReport::Listed(handles) => {
+                    let _ = writeln!(out, "objects {}", handles.len());
+                    for handle in handles {
+                        let _ = writeln!(out, "object {handle:#010x} ({handle})");
+                    }
+                    EXIT_OK
+                }
+                ObjectReport::ListRefused { status, plaintext } => {
+                    let _ = writeln!(out, "list refused with status {status:#04x}");
+                    if let Some(plaintext) = plaintext {
+                        let _ = writeln!(out, "refusal plaintext {}", hex(&plaintext));
+                    }
+                    EXIT_OTHER
+                }
+                ObjectReport::Deleted {
+                    handle,
+                    with_body: false,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "delete {handle:#010x} answered without a body; the outcome is unknown"
+                    );
+                    EXIT_OTHER
+                }
+                ObjectReport::Deleted { handle, status, .. } => {
+                    if status == 0 {
+                        let _ = writeln!(out, "deleted {handle:#010x}");
+                        EXIT_OK
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "delete {handle:#010x} refused with status {status:#04x}"
+                        );
+                        EXIT_OTHER
+                    }
+                }
+            };
+            if let Err(error) = teardown {
+                let _ = writeln!(err, "cvctl: {error}");
+            }
+            code
+        }
+        Err(ObjectFailure::Handshake(error)) => {
+            let _ = writeln!(err, "cvctl: handshake failed: {error}");
+            handshake_error_code(&error)
+        }
+        Err(ObjectFailure::Open(error)) => {
+            let _ = writeln!(err, "cvctl: {error}");
+            open_error_code(&error)
+        }
+        Err(ObjectFailure::Object(error)) => {
+            let _ = writeln!(err, "cvctl: {name} failed: {error}");
+            match error {
+                ObjectError::WrongSequence => EXIT_SEQUENCE,
+                ObjectError::Transport(_) => EXIT_TRANSPORT,
+                _ => EXIT_OTHER,
+            }
         }
     };
     signalled_exit(shutdown, err, code)
@@ -2593,7 +2850,7 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert_eq!(err, "");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 6, "no raw key without the flag: {out}");
+        assert_eq!(lines.len(), 7, "no raw key without the flag: {out}");
         assert_eq!(lines[0], format!("handle {TEST_HANDLE:#010x}"));
         assert_eq!(lines[1], "client nonce 20 bytes");
         assert_eq!(lines[2], "device nonce 20 bytes");
@@ -2603,7 +2860,12 @@ mod tests {
             .expect("host public key line");
         assert_eq!(host.len(), 128, "uncompressed P-256 public key in hex");
         assert!(host.bytes().all(|b| b.is_ascii_hexdigit()));
-        let fingerprint = lines[5]
+        let digest = lines[5]
+            .strip_prefix("device key sha256 ")
+            .expect("device key digest line");
+        assert_eq!(digest.len(), 64, "SHA-256 of the sensor's P-256 key in hex");
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let fingerprint = lines[6]
             .strip_prefix("key fingerprint ")
             .expect("fingerprint line");
         assert_eq!(fingerprint.len(), 16);
@@ -2627,11 +2889,11 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert_eq!(err, "");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 7);
-        let raw = lines[6].strip_prefix("key ").expect("raw key line");
+        assert_eq!(lines.len(), 8);
+        let raw = lines[7].strip_prefix("key ").expect("raw key line");
         assert_eq!(raw.len(), 32);
         assert!(raw.bytes().all(|b| b.is_ascii_hexdigit()));
-        let fingerprint = lines[5]
+        let fingerprint = lines[6]
             .strip_prefix("key fingerprint ")
             .expect("fingerprint");
         assert_ne!(fingerprint, raw, "the fingerprint is not the key");
@@ -2647,7 +2909,7 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}");
         assert_eq!(
             out.lines().count(),
-            6,
+            7,
             "stdout is the ordinary report: {out}"
         );
         assert!(
